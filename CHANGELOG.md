@@ -6,6 +6,8 @@ pre-release (`0.1.0`).
 
 ## Unreleased
 
+## 0.1.3
+
 ### Fixed
 
 - **A capture tool that hangs no longer blocks every later capture.** Captures
