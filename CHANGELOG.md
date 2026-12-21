@@ -6,6 +6,51 @@ pre-release (`0.1.0`).
 
 ## Unreleased
 
+### Fixed
+
+- **A capture tool that hangs no longer blocks every later capture.** Captures
+  run one at a time, and a tool that never exited - `gnome-screenshot -a` on
+  GNOME 50 sits in an X11 picker that cannot appear under Wayland - left every
+  later click queued behind it, with no error and no notification, until the
+  daemon was restarted. Each backend now gets two minutes; one that runs out is
+  killed, reported, and the next backend is tried.
+
+- **A tool that exits without writing an image is reported as a failure.** It
+  used to surface as a confusing error about reading a missing temp file, and
+  now names the backend and points at `doctor`. Like any other backend failure,
+  it hands off to the next backend.
+
+- **Searching no longer fills `~/Pictures/Screenshots`.** GNOME's Screenshot
+  portal saves every capture there, so each search left behind a picture the
+  user never asked to keep. That copy is now removed as soon as it has been
+  read. Only the file the portal returned for the capture in progress is
+  removed; screenshots the user took themselves are never touched. Set
+  `keep_portal_screenshots = true` to keep the copies.
+
+### Added
+
+- **`doctor` warns about `gnome-screenshot` on GNOME Wayland**, where it probes
+  as available but GNOME 50 refuses its area selection. When it is pinned in the
+  config, `doctor` also says to remove the pin, since a pin disables the
+  fallback that would otherwise reach the portal.
+
+- **The README lists the build dependencies for the window** (`libgtk-4-dev`
+  and `libadwaita-1-dev` on Debian-based systems) and explains that they are
+  needed only to build, not to run.
+
+### Changed
+
+- The test suite is now **129 tests**, adding coverage for the capture timeout,
+  a tool that exits without an image, the `gnome-screenshot` warning, and
+  removing the portal's saved copy unless the user keeps it.
+
+### Known issues
+
+- **Do not pin `capture_backend = "gnome-screenshot"` on GNOME 50.** The 0.1.0
+  notes suggest it as a workaround for the GNOME 46 portal bug, but on GNOME 50
+  `gnome-screenshot` cannot select an area under Wayland, and a pin disables the
+  fallback to the portal, which works there. Remove the pin.
+
 ## 0.1.2
 
 ### Fixed
