@@ -1,5 +1,5 @@
 Package: capture-to-search
-Version: 0.1.2
+Version: 0.1.3
 Architecture: arm64
 Depends: libgtk-4-1, libadwaita-1-0, curl, gnupg
 Recommends: xdg-desktop-portal, xdg-utils
@@ -8,11 +8,11 @@ Maintainer: dipakmdhrm <dipakmdhrm@gmail.com>
 Homepage: https://github.com/dipakmdhrm/capture-to-search
 Priority: optional
 Section: graphics
-Filename: pool/main/c/capture-to-search/capture-to-search_0.1.2_arm64.deb
-Size: 3836334
-SHA256: b2d41e0d51392474497e1c5388c845d3c16c706e18404b9506994905f5041250
-SHA1: f537b47b7bd40b7723b33e84a4f53f5a7e4ae62a
-MD5sum: bc6acc2d6f581035bb22c2b8ecd37d3c
+Filename: pool/main/c/capture-to-search/capture-to-search_0.1.3_arm64.deb
+Size: 3849932
+SHA256: ac662c4961c06224a396e663fd61b00de5574e0771c10d1e74b0dc0324509cb6
+SHA1: e4bd145d4c98b376d95bf76e4231497f73645285
+MD5sum: d76cf7f839c0e6f38d588190780c88ee
 Description: Search any part of your screen with Google Lens
  Capture to Search sits in the system tray. Press Capture, drag out a region of
  the screen, and your browser opens on the Google Lens results for whatever you
