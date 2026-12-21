@@ -98,12 +98,13 @@ async fn pipeline(
     let env = SessionEnv::detect();
     // Walks the backend chain: a backend that fails hands off to the next, so
     // one broken desktop integration does not strand the user.
-    let (backend, bytes) = match capture::capture(&env, cfg.capture_backend.as_deref(), mode).await
-    {
-        Ok(v) => v,
-        Err(capture::CaptureError::Cancelled) => return Ok(None),
-        Err(e) => return Err(anyhow::anyhow!(e).context("capturing the screen")),
-    };
+    let pinned = cfg.capture_backend.as_deref();
+    let (backend, bytes) =
+        match capture::capture(&env, pinned, mode, cfg.keep_portal_screenshots).await {
+            Ok(v) => v,
+            Err(capture::CaptureError::Cancelled) => return Ok(None),
+            Err(e) => return Err(anyhow::anyhow!(e).context("capturing the screen")),
+        };
     tracing::debug!("captured with {}", backend.name());
 
     // Log what the backend actually handed us. When a user reports "Lens shows

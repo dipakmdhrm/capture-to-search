@@ -12,6 +12,13 @@ Every capture is uploaded to Google by your browser, in your browser's session.
 Staged pages embed the capture and are written owner-only, then deleted; kept
 copies (`keep_captures`) are owner-only too.
 
+GNOME's Screenshot portal also saves each capture into `~/Pictures/Screenshots`.
+That copy is removed as soon as it has been read, unless you set
+`keep_portal_screenshots = true`. Only the file the portal returned for the
+capture in progress is ever removed; screenshots you took yourself are never
+touched. GNOME's screenshot UI also puts the capture on the clipboard, which is
+outside this app's control.
+
 ## Install
 
 Prebuilt packages install both binaries, the icons, and the desktop entry.
@@ -103,6 +110,7 @@ autostart = false          # mirrors the ~/.config/autostart entry
 max_upload_edge = 1600     # longest edge before upload; Lens downscales similarly
 capture_backend = "portal" # pin a backend; omit to auto-detect
 keep_captures = false      # keep a copy of each capture
+keep_portal_screenshots = false # keep the copy GNOME's portal saves in ~/Pictures
 notify_on_error = true     # desktop notification when a capture fails
 lens_endpoint = "https://lens.google.com/v3/upload"
 ```
@@ -110,6 +118,12 @@ lens_endpoint = "https://lens.google.com/v3/upload"
 Pinning `capture_backend` disables the fallback chain, including the region
 rule below: pin a backend that cannot select part of the screen and every
 capture returns the whole screen. The daemon logs a warning when that happens.
+
+Do not pin `gnome-screenshot` on GNOME Wayland. On GNOME 50 it can no longer
+select an area there: it exits without an image, or hangs until the capture
+times out after two minutes. `doctor` flags this. Older advice recommended the
+pin to work around a GNOME 46 portal bug; on GNOME 50 the portal works and the
+pin is what breaks capture.
 
 `lens_endpoint` is exposed because it is what the Lens web client posts to, not
 a documented public API. It becomes the staged page's form action. If Google
@@ -130,14 +144,16 @@ Capture probes an ordered list of backends and uses the first that works:
 | 1 | `xdg-desktop-portal` Screenshot | GNOME, KDE, Cinnamon/XFCE/MATE, wlroots, COSMIC - X11 and Wayland |
 | 2 | `grim` + `slurp` | wlroots compositors with no portal |
 | 3 | `spectacle` | KDE without portal |
-| 4 | `gnome-screenshot` | GNOME without portal |
+| 4 | `gnome-screenshot` | GNOME without portal (X11, or Wayland before GNOME 50) |
 | 5 | `xfce4-screenshooter` | XFCE |
 | 6 | `flameshot` | X11, cross-desktop |
 | 7 | `maim` / `scrot` / `import` | generic X11 fallbacks |
 
 The portal is first because it is the only backend that works under a strict
 Wayland compositor. That order is the one used for a full-screen capture; for a
-region, backends that cannot select one are tried last.
+region, backends that cannot select one are tried last. A backend that fails,
+exits without writing an image, or runs for more than two minutes hands off to
+the next one, so one broken tool cannot stall every later capture.
 
 > **The region trap.** The Screenshot portal has no region flag. Asking for part
 > of the screen means setting `interactive`, which hands over to the desktop's
@@ -202,6 +218,21 @@ any left behind by a one-shot run are swept on the next capture.
 App ID: `io.github.dipakmdhrm.CaptureToSearch`.
 
 ## Build
+
+The daemon needs only a Rust toolchain. The GUI links GTK 4.14+ and libadwaita
+1.5+, so building it also needs their development headers. These are
+build-time only; the installed app needs just the runtime libraries, which the
+packages pull in.
+
+```bash
+sudo apt install libgtk-4-dev libadwaita-1-dev pkg-config   # Debian / Ubuntu / Mint
+sudo dnf install gtk4-devel libadwaita-devel                # Fedora
+sudo pacman -S gtk4 libadwaita                              # Arch (headers included)
+```
+
+Without them, `cargo build --workspace` stops with `Package 'gtk4' not found`
+(or `pango`, `cairo`, `glib-2.0`, ...). Plain `cargo build` still works, and
+the daemon then uses the window from an installed package if there is one.
 
 ```bash
 cargo build --workspace      # daemon + GUI

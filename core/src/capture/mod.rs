@@ -25,14 +25,25 @@
 
 pub mod portal;
 
-use std::path::PathBuf;
+use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use tokio::process::Command;
 
 use crate::ipc::CaptureMode;
 use crate::paths;
+
+/// How long one backend may run before it is abandoned.
+///
+/// Generous, because an interactive picker legitimately waits on the user. The
+/// point is liveness, not speed: captures run one at a time, so a backend that
+/// never returns blocks every later capture until the daemon restarts, with no
+/// error to show for it. `gnome-screenshot -a` on GNOME 50 does exactly that -
+/// it sits in an X11 fallback picker that cannot appear under Wayland.
+pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Which display server the session is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,6 +262,25 @@ impl Backend {
         })
     }
 
+    /// A known problem with this backend here that probing cannot see.
+    ///
+    /// `gnome-screenshot` probes as available on GNOME Wayland - the binary is
+    /// installed - but it cannot draw an area picker there itself; it asks
+    /// GNOME Shell for one over a private interface. GNOME 50 refuses, and the
+    /// tool falls back to an X11 picker that never appears, then exits without
+    /// an image or does not exit at all. GNOME 46 still served it, so this is a
+    /// warning rather than a probe failure: on older GNOME it remains the
+    /// portal's fallback.
+    pub fn caveat(&self, env: &SessionEnv) -> Option<&'static str> {
+        if !matches!(self, Self::GnomeScreenshot) {
+            return None;
+        }
+        if !env.is_wayland() || !env.is_desktop("gnome") {
+            return None;
+        }
+        Some("area selection fails on newer GNOME Wayland (seen on GNOME 50); prefer the portal")
+    }
+
     pub async fn probe(&self, env: &SessionEnv) -> Probe {
         // Session gating first, so an installed-but-wrong tool reports the
         // useful reason rather than a bare "available".
@@ -303,9 +333,16 @@ impl Backend {
     }
 
     /// Take a screenshot, returning encoded PNG bytes.
-    pub async fn capture(&self, mode: CaptureMode) -> std::result::Result<Vec<u8>, CaptureError> {
+    ///
+    /// `keep_portal_file` is `config.keep_portal_screenshots`; only the portal
+    /// leaves a file behind that is not ours to stage.
+    pub async fn capture(
+        &self,
+        mode: CaptureMode,
+        keep_portal_file: bool,
+    ) -> std::result::Result<Vec<u8>, CaptureError> {
         match self {
-            Self::Portal => portal::capture(mode).await,
+            Self::Portal => portal::capture(mode, keep_portal_file).await,
             Self::Flameshot => self.capture_via_stdout(mode).await,
             other => {
                 debug_assert!(
@@ -434,18 +471,7 @@ impl Backend {
             let _ = tokio::fs::remove_file(&out).await;
             return Err(CaptureError::Cancelled);
         }
-        let bytes = tokio::fs::read(&out)
-            .await
-            .with_context(|| format!("reading capture from {}", out.display()))
-            .map_err(CaptureError::Failed)?;
-        let _ = tokio::fs::remove_file(&out).await;
-        if bytes.is_empty() {
-            return Err(CaptureError::Failed(anyhow!(
-                "{} produced an empty file",
-                self.name()
-            )));
-        }
-        Ok(bytes)
+        read_output(self.name(), &out).await
     }
 
     /// Backends that stream the image to stdout.
@@ -535,17 +561,29 @@ pub async fn select(env: &SessionEnv, pinned: Option<&str>, mode: CaptureMode) -
 ///
 /// A cancel ends the whole attempt; only a genuine backend failure moves on.
 /// Pinning a backend in config disables the fallback, because a pin is an
-/// explicit instruction not to go looking elsewhere.
+/// explicit instruction not to go looking elsewhere. Every attempt is bounded
+/// by [`CAPTURE_TIMEOUT`], and running out of time counts as a failure.
 pub async fn capture(
     env: &SessionEnv,
     pinned: Option<&str>,
     mode: CaptureMode,
+    keep_portal_file: bool,
 ) -> std::result::Result<(Backend, Vec<u8>), CaptureError> {
     if pinned.is_some() {
         let backend = select(env, pinned, mode)
             .await
             .map_err(CaptureError::Failed)?;
-        let bytes = backend.capture(mode).await?;
+        // Here rather than in `select`, which `doctor` also calls and which
+        // would then interleave this with a report that prints it already.
+        if let Some(why) = backend.caveat(env) {
+            tracing::warn!("pinned backend '{}': {why}", backend.name());
+        }
+        let bytes = bounded(
+            backend.name(),
+            CAPTURE_TIMEOUT,
+            backend.capture(mode, keep_portal_file),
+        )
+        .await?;
         return Ok((backend, bytes));
     }
 
@@ -555,7 +593,8 @@ pub async fn capture(
             continue;
         }
         tracing::info!("capturing via {} ({})", backend.name(), mode.as_str());
-        match backend.capture(mode).await {
+        let attempt = backend.capture(mode, keep_portal_file);
+        match bounded(backend.name(), CAPTURE_TIMEOUT, attempt).await {
             Ok(bytes) => return Ok((backend, bytes)),
             Err(CaptureError::Cancelled) => return Err(CaptureError::Cancelled),
             Err(e) => {
@@ -602,6 +641,57 @@ pub async fn report(env: &SessionEnv, pinned: Option<&str>) -> Report {
     }
 }
 
+/// Run one backend attempt, giving up after `limit`.
+///
+/// Dropping the attempt is what stops it: the helpers below spawn with
+/// `kill_on_drop`, so a hung tool is killed rather than left holding a grab.
+async fn bounded<F>(
+    name: &str,
+    limit: Duration,
+    attempt: F,
+) -> std::result::Result<Vec<u8>, CaptureError>
+where
+    F: Future<Output = std::result::Result<Vec<u8>, CaptureError>>,
+{
+    match tokio::time::timeout(limit, attempt).await {
+        Ok(result) => result,
+        Err(_) => Err(CaptureError::Failed(anyhow!(
+            "{name} did not finish within {limit:?}; abandoned it"
+        ))),
+    }
+}
+
+/// Read and remove the image a file-writing backend left at `out`.
+///
+/// A tool that exits zero without writing anything has not been cancelled -
+/// a cancel exits non-zero - it has failed to capture at all. Report it as
+/// that, so the chain moves on and the message points at the backend rather
+/// than at a missing temp file.
+async fn read_output(name: &str, out: &Path) -> std::result::Result<Vec<u8>, CaptureError> {
+    let read = tokio::fs::read(out).await;
+    let _ = tokio::fs::remove_file(out).await;
+    let bytes = match read {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CaptureError::Failed(anyhow!(
+                "{name} exited successfully but wrote no image; it may be unable \
+                 to capture on this session (see `capture-to-searchd doctor`)"
+            )));
+        }
+        Err(e) => {
+            return Err(CaptureError::Failed(
+                anyhow::Error::new(e).context(format!("reading capture from {}", out.display())),
+            ));
+        }
+    };
+    if bytes.is_empty() {
+        return Err(CaptureError::Failed(anyhow!(
+            "{name} produced an empty file"
+        )));
+    }
+    Ok(bytes)
+}
+
 // --- process helpers -------------------------------------------------------
 
 /// Locate `bin` on `PATH`.
@@ -618,6 +708,7 @@ async fn run(bin: &str, args: &[&str]) -> Result<bool> {
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
+        .kill_on_drop(true)
         .status()
         .await
         .with_context(|| format!("spawning {bin}"))?;
@@ -629,6 +720,7 @@ async fn run_capture_stdout(bin: &str, args: &[&str]) -> Result<Vec<u8>> {
     let output = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .with_context(|| format!("spawning {bin}"))?;
@@ -834,11 +926,86 @@ mod tests {
         // A pin is an explicit instruction not to go looking elsewhere: pinning
         // an X11 tool on Wayland must fail, not silently use the portal.
         let env = env_with(SessionType::Wayland);
-        let err = capture(&env, Some("scrot"), CaptureMode::Area)
+        let err = capture(&env, Some("scrot"), CaptureMode::Area, false)
             .await
             .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("unusable"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn a_hung_backend_is_abandoned_instead_of_blocking_later_captures() {
+        // Captures are serialized. `gnome-screenshot -a` on GNOME 50 never
+        // exits, and without a bound every later click queued behind it
+        // silently. It must come back as a failure, so the chain moves on and
+        // the user is told, and not as a cancel, which would end the attempt
+        // with no message.
+        let hung = std::future::pending();
+        let err = bounded("gnome-screenshot", Duration::from_millis(10), hung)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CaptureError::Failed(_)), "got: {err}");
+        assert!(err.to_string().contains("gnome-screenshot"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_finishes_in_time_is_unaffected_by_the_bound() {
+        let done = async { Ok(vec![1, 2, 3]) };
+        let bytes = bounded("portal", Duration::from_secs(5), done)
+            .await
+            .unwrap();
+        assert_eq!(bytes, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn a_tool_that_exits_cleanly_without_an_image_is_a_failure_not_a_cancel() {
+        // gnome-screenshot on GNOME 50 exits zero having written nothing. As a
+        // cancel it would end the attempt silently; as a raw read error it
+        // pointed at a temp file instead of the backend.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("never-written.png");
+        let err = read_output("gnome-screenshot", &out).await.unwrap_err();
+        assert!(matches!(err, CaptureError::Failed(_)), "got: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains("gnome-screenshot"), "got: {msg}");
+        assert!(msg.contains("wrote no image"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn a_written_image_is_read_and_its_staging_file_removed() {
+        // The staging file is a picture of the user's screen; it must not
+        // outlive the read.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("capture.png");
+        std::fs::write(&out, b"png").unwrap();
+        let bytes = read_output("scrot", &out).await.unwrap();
+        assert_eq!(bytes, b"png");
+        assert!(!out.exists(), "staging file must be removed after reading");
+    }
+
+    #[tokio::test]
+    async fn an_empty_image_is_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("capture.png");
+        std::fs::write(&out, b"").unwrap();
+        let err = read_output("scrot", &out).await.unwrap_err();
+        assert!(err.to_string().contains("empty"), "got: {err}");
+    }
+
+    #[test]
+    fn gnome_screenshot_is_flagged_on_gnome_wayland_only() {
+        // It probes as available there - the binary exists - but GNOME 50
+        // refuses its area selection. Only this warning tells a user who
+        // pinned it why every capture does nothing.
+        let wayland = env_with(SessionType::Wayland);
+        assert!(Backend::GnomeScreenshot.caveat(&wayland).is_some());
+        // On X11 it draws its own picker, and other desktops never served it
+        // through GNOME Shell in the first place.
+        assert!(Backend::GnomeScreenshot
+            .caveat(&env_with(SessionType::X11))
+            .is_none());
+        assert!(Backend::GnomeScreenshot.caveat(&kde_wayland()).is_none());
+        assert!(Backend::Portal.caveat(&wayland).is_none());
     }
 
     /// The file-writing backends, for exhaustive command checks.

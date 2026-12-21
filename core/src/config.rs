@@ -53,6 +53,12 @@ pub struct Config {
     /// Off by default: captures are screen contents and shouldn't linger.
     pub keep_captures: bool,
 
+    /// Keep the copy some desktops save when the Screenshot portal captures.
+    /// GNOME writes every portal capture into `~/Pictures/Screenshots`; off by
+    /// default, since searching an image is not a request to file it away.
+    /// Screenshots the user took themselves are never touched either way.
+    pub keep_portal_screenshots: bool,
+
     /// Show a desktop notification when a capture fails. Successes are silent
     /// because the browser tab opening is its own confirmation.
     pub notify_on_error: bool,
@@ -69,6 +75,7 @@ impl Default for Config {
             max_upload_edge: DEFAULT_MAX_UPLOAD_EDGE,
             capture_backend: None,
             keep_captures: false,
+            keep_portal_screenshots: false,
             notify_on_error: true,
             lens_endpoint: DEFAULT_LENS_ENDPOINT.to_string(),
         }
@@ -148,6 +155,7 @@ mod tests {
             max_upload_edge: 1200,
             capture_backend: Some("portal".into()),
             keep_captures: true,
+            keep_portal_screenshots: true,
             notify_on_error: false,
             lens_endpoint: "https://example.invalid/upload".into(),
         };

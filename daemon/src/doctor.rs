@@ -50,13 +50,15 @@ pub async fn run() -> anyhow::Result<()> {
     for (backend, probe) in &report.probes {
         let is_selected = report.region.as_ref() == Some(backend);
         let marker = if is_selected { ">" } else { " " };
+        // Probing cannot see these, so a selected backend shows one too.
+        let caveat = backend.caveat(&env).unwrap_or_default().to_string();
         let (state, detail) = match probe {
-            Probe::Available if is_selected => ("SELECTED", String::new()),
+            Probe::Available if is_selected => ("SELECTED", caveat),
             // An available backend that cannot select a region is the whole
             // reason this report exists: it succeeds and returns a full screen.
             Probe::Available => (
                 "available",
-                backend.region_limitation(&env).unwrap_or_default(),
+                backend.region_limitation(&env).unwrap_or(caveat),
             ),
             Probe::Unavailable(why) => ("unavailable", why.clone()),
             Probe::Disabled(why) => ("disabled", why.clone()),
@@ -81,6 +83,16 @@ pub async fn run() -> anyhow::Result<()> {
     row("full screen", &backend_name(report.screen));
     if let Some(pinned) = &cfg.capture_backend {
         println!("\n  (pinned via config: capture_backend = \"{pinned}\")");
+        // A pin disables fallback, so a pinned backend with a known problem is
+        // the likeliest reason for "nothing happens" - say how to undo it.
+        let caveat = Backend::ALL
+            .iter()
+            .find(|b| b.name() == pinned)
+            .and_then(|b| b.caveat(&env));
+        if let Some(why) = caveat {
+            println!("  warning: {why}.");
+            println!("  Remove capture_backend from the config to fall back automatically.");
+        }
     }
 
     section("Tray");

@@ -10,8 +10,18 @@
 //! before we subscribe, we pass an explicit `handle_token`, precompute the
 //! handle path, and start listening *before* issuing the call - the pattern the
 //! portal documentation prescribes.
+//!
+//! **The saved copy.** GNOME's portal does not hand back a scratch file: it
+//! saves every interactive screenshot into the user's `~/Pictures/Screenshots`
+//! and returns that path. Left alone, each search adds a picture the user never
+//! asked to keep. The folder cannot decide what to delete, since it also holds
+//! the user's own screenshots, so provenance does: the portal's contract is
+//! that the returned file is the one it produced for our request, so that one
+//! file - and nothing else - is removed after reading. Gradia's "delete
+//! screenshots" setting rests on the same rule. See [`should_remove`].
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::{anyhow, Context};
 use futures::StreamExt;
@@ -52,11 +62,19 @@ pub async fn probe() -> std::result::Result<(), String> {
 /// popping a selection picker would answer a different question. Reporting the
 /// failure lets the backend chain hand off to a tool that can do full-screen
 /// without a prompt.
-pub async fn capture(mode: CaptureMode) -> std::result::Result<Vec<u8>, CaptureError> {
-    capture_with(!matches!(mode, CaptureMode::Screen)).await
+/// `keep_saved` is `config.keep_portal_screenshots`: leave the copy the desktop
+/// saved for this capture in place instead of removing it.
+pub async fn capture(
+    mode: CaptureMode,
+    keep_saved: bool,
+) -> std::result::Result<Vec<u8>, CaptureError> {
+    capture_with(!matches!(mode, CaptureMode::Screen), keep_saved).await
 }
 
-async fn capture_with(interactive: bool) -> std::result::Result<Vec<u8>, CaptureError> {
+async fn capture_with(
+    interactive: bool,
+    keep_saved: bool,
+) -> std::result::Result<Vec<u8>, CaptureError> {
     let conn = zbus::Connection::session()
         .await
         .context("connect to session bus")?;
@@ -149,16 +167,13 @@ async fn capture_with(interactive: bool) -> std::result::Result<Vec<u8>, Capture
         .with_context(|| format!("reading portal screenshot from {path}"))
         .map_err(CaptureError::Failed)?;
 
-    // Only clean up files the portal staged in a temp or cache location.
-    //
-    // GNOME's portal saves interactive screenshots into the user's
-    // ~/Pictures/Screenshots and hands back *that* path - deleting it would
-    // silently destroy the user's own screenshot library. Privacy hygiene for
-    // our staging files must not extend to files that belong to the user.
-    if is_disposable(std::path::Path::new(&path)) {
-        let _ = tokio::fs::remove_file(&path).await;
+    if should_remove(Path::new(&path), keep_saved) {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => tracing::debug!("removed portal screenshot {path}"),
+            Err(e) => tracing::warn!("could not remove portal screenshot {path}: {e}"),
+        }
     } else {
-        tracing::debug!("leaving portal screenshot in place (user-owned): {path}");
+        tracing::debug!("leaving portal screenshot in place: {path}");
     }
 
     if bytes.is_empty() {
@@ -166,6 +181,18 @@ async fn capture_with(interactive: bool) -> std::result::Result<Vec<u8>, Capture
     }
     tracing::debug!("portal returned {} bytes from {path}", bytes.len());
     Ok(bytes)
+}
+
+/// Should the file the portal handed back for this request be removed once it
+/// has been read?
+///
+/// `path` must only ever be the portal's returned file: that it was produced
+/// for this request is what makes removing it safe, wherever it lives. It goes
+/// unless the user asked to keep these copies - and even then a file in a temp
+/// or cache location goes, since that is screen contents in scratch space
+/// rather than a copy anyone means to keep.
+fn should_remove(path: &Path, keep_saved: bool) -> bool {
+    !keep_saved || is_disposable(path)
 }
 
 /// Is this a scratch file we may delete, rather than one belonging to the user?
@@ -236,10 +263,11 @@ mod tests {
     }
 
     #[test]
-    fn user_screenshots_are_never_deleted() {
+    fn the_users_pictures_are_never_treated_as_scratch_space() {
         // GNOME's portal saves interactive screenshots into the user's
-        // ~/Pictures/Screenshots and returns that path. Deleting it would
-        // destroy the user's own screenshot library.
+        // ~/Pictures/Screenshots and returns that path. Treating the folder as
+        // disposable would override keep_portal_screenshots there, and any
+        // future use of this check would reach the user's own library.
         let home = std::env::var("HOME").unwrap_or_else(|_| "/home/someone".into());
         let user_shot = std::path::PathBuf::from(&home)
             .join("Pictures/Screenshots/Screenshot from 2026-08-27.png");
@@ -263,6 +291,33 @@ mod tests {
             let p = std::path::PathBuf::from(rt).join("capture-to-search/x.png");
             assert!(is_disposable(&p));
         }
+    }
+
+    fn saved_shot() -> std::path::PathBuf {
+        std::path::PathBuf::from(
+            "/home/someone/Pictures/Screenshots/Screenshot From 2026-12-21.png",
+        )
+    }
+
+    #[test]
+    fn the_copy_gnome_saved_for_this_search_is_removed() {
+        // Without this every search leaves a picture in ~/Pictures/Screenshots
+        // that the user never asked to keep. Being in the user's own folder
+        // must not save it: it was produced for our request.
+        assert!(should_remove(&saved_shot(), false));
+    }
+
+    #[test]
+    fn keep_portal_screenshots_leaves_the_saved_copy_alone() {
+        assert!(!should_remove(&saved_shot(), true));
+    }
+
+    #[test]
+    fn scratch_files_are_removed_even_when_keeping_saved_copies() {
+        // keep_portal_screenshots is about the user's Pictures, not a license
+        // to leave screen contents lying in /tmp.
+        let scratch = std::path::Path::new("/tmp/portal-shot.png");
+        assert!(should_remove(scratch, true));
     }
 
     #[test]

@@ -71,7 +71,8 @@ describe work that has not shipped. Two rules specific to this file:
 - **Fixing a documented known issue means deleting its bullet from
   `### Known issues`** and describing the fix under `### Fixed`. A stale known
   issue is worse than none: it tells users to work around something that no
-  longer happens. The current entries cover the GNOME 46 portal handoff,
+  longer happens. The current entries cover the GNOME 46 portal handoff (and,
+  under Unreleased, why its `gnome-screenshot` pin breaks on GNOME 50),
   full-screen capture cost on multi-monitor setups, longest-edge downscaling,
   and Flatpak autostart.
 - Entries say what changed *for the user* and why, matching the existing prose
@@ -86,7 +87,7 @@ inaccurate. The things that drift most easily in this repo:
 - the config block under **Configuration** and the fields on `Config`
 - the command list under **Usage** and what `main.rs` actually parses
 - the invariants and IPC notes here, when a message, guard, or fallback changes
-- the test count quoted in `CHANGELOG.md` (currently 120), which every added test
+- the test count quoted in `CHANGELOG.md` (currently 129), which every added test
   invalidates: `cargo test --workspace` prints the real number
 
 Doc comments count as documentation. The module headers carry this codebase's
@@ -247,7 +248,24 @@ failure); `flow::run_standalone` is the no-daemon one-shot path. Both share
   a desktop to it only with evidence from its actual picker.
 - **A pinned `capture_backend` disables fallback.** A pin is an explicit
   instruction not to look elsewhere, so it errors rather than quietly using the
-  portal.
+  portal. `Backend::caveat` carries known problems probing cannot see
+  (`gnome-screenshot` on GNOME 50 Wayland); `doctor` and the pinned path warn
+  with it.
+- **Every backend attempt is bounded by `CAPTURE_TIMEOUT`, and a timeout is
+  `Failed`, not `Cancelled`.** Captures are serialized, so one tool that never
+  exits would block every later capture silently. Spawned tools use
+  `kill_on_drop`, which is what actually kills them when the attempt is
+  dropped; keep it on any new spawn helper. Likewise a tool that exits zero
+  without writing its file is `Failed` (`read_output`): a cancel exits non-zero.
+- **The portal's returned file is removed by provenance, never by folder.**
+  GNOME saves portal captures into `~/Pictures/Screenshots` alongside the
+  user's own screenshots. Only the exact path the portal returned for our
+  request is passed to `portal::should_remove`, which removes it unless
+  `keep_portal_screenshots` is set (temp/cache files go regardless). Never
+  pass it any other path, and do not widen this to "anything in that folder".
+  An earlier draft also compared mtimes against the request time; it was
+  dropped as redundant with the portal's contract and only able to cause
+  false keeps. Gradia uses the same returned-URI rule.
 - **`Backend::file_command` is pure and separately tested.** A wrong flag fails
   *silently* (drop `-a` from `gnome-screenshot` and a region request captures
   the whole screen with no error), so keep command construction out of the code
